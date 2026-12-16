@@ -15,8 +15,10 @@ export default tseslint.config(
       "@stylistic/quotes": ["error", "double"],
       "@stylistic/semi": ["error", "always"],
       "@stylistic/comma-dangle": ["error", "always-multiline"],
-      "@stylistic/object-curly-spacing": ["error", "always"],
-      "@stylistic/array-bracket-spacing": ["error", "never"],
+      "@stylistic/list-style": ["error", {
+        singleLine: { spacing: "never" },
+        overrides: { "{}": { singleLine: { spacing: "always" } }, "()": "off", "<>": "off" },
+      }],
       "@stylistic/arrow-parens": ["error", "always"],
       "@stylistic/brace-style": ["error", "1tbs"],
       "@stylistic/space-before-function-paren": ["error", { anonymous: "never", named: "never", asyncArrow: "always" }],

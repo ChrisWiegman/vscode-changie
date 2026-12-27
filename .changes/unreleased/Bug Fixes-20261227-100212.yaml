@@ -1,3 +1,0 @@
-kind: Bug Fixes
-body: Fix adding entries hanging when changie needs more input, and changie warnings being reported as failures
-time: 2026-12-27T10:02:12.954594-06:00

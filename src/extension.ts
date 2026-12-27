@@ -2,9 +2,9 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { ChangelogProvider, EntryItem } from "./changelogProvider";
-import { findChangieBin, isChangieInPackageJson, readConfig, readReleases, readUnreleasedEntries, runChangie, runGitCommit, updatePackageVersionFiles } from "./changie";
+import { findChangieBin, isChangieInPackageJson, listReleaseFiles, listUnreleasedFiles, readConfig, readReleases, readUnreleasedEntries, runChangie, runGitCommit, updatePackageVersionFiles, versionFromFile } from "./changie";
 import { ReleasesProvider } from "./releasesProvider";
-import type { ChangieConfig, WorkspaceInfo } from "./types";
+import type { ChangieConfig, KindConfig, WorkspaceInfo } from "./types";
 
 export interface ExtensionApi {
 	readonly provider: ChangelogProvider;
@@ -21,6 +21,50 @@ const VERSION_OPTIONS = [
 
 function isEnoentError(err: unknown): boolean {
 	return err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+// Prefer the CLI's own message over Node's "Command failed: <full command line>".
+function describeError(err: unknown): string {
+	const { stderr, killed } = (err ?? {}) as { stderr?: string; killed?: boolean };
+
+	if (killed) return "the command timed out.";
+
+	return stderr?.trim().split("\n")[0] || (err instanceof Error ? err.message : String(err));
+}
+
+// Workspace Trust: the CLI may come from the workspace's own node_modules, and
+// committing runs the repository's git hooks, so neither is safe before trust.
+function requireTrust(): boolean {
+	if (vscode.workspace.isTrusted) return true;
+
+	void vscode.window.showErrorMessage("Changie: trust this workspace to run changie commands.");
+
+	return false;
+}
+
+async function handleNewEntryError(root: string, args: string[], err: unknown): Promise<void> {
+	const message = `changie new failed: ${describeError(err)}`;
+
+	// Custom choices and projects are only supported by changie's own prompts.
+	if (!/prompt is disabled/i.test(message)) {
+		void vscode.window.showErrorMessage(message);
+
+		return;
+	}
+
+	const choice = await vscode.window.showErrorMessage(message, "Continue in Terminal");
+
+	if (choice === "Continue in Terminal") {
+		// Launching changie directly avoids having to shell-quote the entry body.
+		vscode.window
+			.createTerminal({
+				name: "Changie: new",
+				cwd: root,
+				shellPath: findChangieBin(root, getConfiguredPath()),
+				shellArgs: args,
+			})
+			.show();
+	}
 }
 
 async function handleChangieNotFound(workspaceRoot: string): Promise<void> {
@@ -43,7 +87,7 @@ async function handleChangieNotFound(workspaceRoot: string): Promise<void> {
 	}
 }
 
-function bumpVersionFiles(workspaceRoot: string, version: string): void {
+function bumpVersionFiles(workspaceRoot: string, version: string): boolean {
 	const result = updatePackageVersionFiles(workspaceRoot, version);
 
 	if (result.noVersionField) {
@@ -51,6 +95,8 @@ function bumpVersionFiles(workspaceRoot: string, version: string): void {
 			"Changie: package.json has no version field — skipped automatic version update.",
 		);
 	}
+
+	return result.bumped;
 }
 
 function getConfiguredPath(): string | undefined {
@@ -173,14 +219,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 	context.subscriptions.push(
 		vscode.commands.registerCommand(
 			"changie.newEntry",
-			async (args?: { kind?: string; body?: string }) => {
+			async (args?: { kind?: string; body?: string; component?: string }) => {
+				if (!requireTrust()) return;
+
 				const ws = await pickWorkspace(currentWorkspaces);
 
 				if (!ws) return;
 
-				const kind =
-					args?.kind ??
-					(await pickKind(ws.config));
+				const component = args?.component ?? (await pickComponent(ws.config));
+
+				if (component === undefined) return;
+
+				const kind = args?.kind
+					? (ws.config.kinds.find((k) => k.label === args.kind) ?? { label: args.kind })
+					: await pickKind(ws.config);
 
 				if (!kind) return;
 
@@ -192,47 +244,42 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 						validateInput: (v) => (v.trim().length === 0 ? "Body cannot be empty" : undefined),
 					}));
 
-				if (!body) return;
+				if (!body?.trim()) return;
 
-				const unreleasedDir = path.join(ws.root, ws.config.changesDir, ws.config.unreleasedDir);
-				const beforeUnreleased = new Set(
-					fs.existsSync(unreleasedDir)
-						? fs.readdirSync(unreleasedDir).filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"))
-						: [],
-				);
+				const cliArgs = ["new", "--body", body.trim()];
+
+				if (component) cliArgs.push("--component", component);
+
+				if (kind.label) cliArgs.push("--kind", kind.key ?? kind.label);
+
+				const before = new Set(listUnreleasedFiles(ws.root, ws.config));
 
 				try {
-					await runChangie(ws.root, ["new", "--kind", kind, "--body", body.trim()], getConfiguredPath());
+					await runChangie(ws.root, cliArgs, getConfiguredPath());
 
 					const cfg = vscode.workspace.getConfiguration("changie");
 
 					if (cfg.get<boolean>("autoCommitOnNewEntry", true)) {
 						const msg = cfg.get<string>("commitMessageNewEntry", "Updated changelog");
-						const newEntryFiles = (
-							fs.existsSync(unreleasedDir)
-								? fs.readdirSync(unreleasedDir).filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"))
-								: []
-						)
-							.filter((f) => !beforeUnreleased.has(f))
-							.map((f) => path.join(unreleasedDir, f));
+						const newEntryFiles = listUnreleasedFiles(ws.root, ws.config).filter((f) => !before.has(f));
 
 						if (newEntryFiles.length > 0) {
 							try {
 								await runGitCommit(ws.root, newEntryFiles, msg);
 							} catch (gitErr) {
-								void vscode.window.showWarningMessage(`Changelog entry added but git commit failed: ${String(gitErr)}`);
+								void vscode.window.showWarningMessage(`Changelog entry added but git commit failed: ${describeError(gitErr)}`);
 							}
 						}
 					}
 
 					refresh();
 
-					void vscode.window.showInformationMessage(`Changelog entry added: [${kind}] ${body.trim()}`);
+					void vscode.window.showInformationMessage(`Changelog entry added: ${kind.label ? `[${kind.label}] ` : ""}${body.trim()}`);
 				} catch (err) {
 					if (isEnoentError(err)) {
 						await handleChangieNotFound(ws.root);
 					} else {
-						void vscode.window.showErrorMessage(`changie new failed: ${String(err)}`);
+						await handleNewEntryError(ws.root, cliArgs, err);
 					}
 				}
 			},
@@ -241,6 +288,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand("changie.batchRelease", async () => {
+			if (!requireTrust()) return;
+
 			const ws = await pickWorkspace(currentWorkspaces);
 
 			if (!ws) return;
@@ -272,83 +321,46 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 			}
 
 			try {
-				const changesDir = path.join(ws.root, ws.config.changesDir);
-				const batchUnreleasedDir = path.join(changesDir, ws.config.unreleasedDir);
-
-				const beforeVersionedFiles = new Set(
-					fs.existsSync(changesDir)
-						? fs.readdirSync(changesDir).filter((f) => /^\d/.test(f) && f.endsWith(".md"))
-						: [],
-				);
-				const beforeUnreleasedFiles = new Set(
-					fs.existsSync(batchUnreleasedDir)
-						? fs.readdirSync(batchUnreleasedDir).filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"))
-						: [],
-				);
+				const beforeReleases = new Set(listReleaseFiles(ws.root, ws.config));
+				const beforeUnreleased = listUnreleasedFiles(ws.root, ws.config);
 
 				await runChangie(ws.root, ["batch", version], getConfiguredPath());
 
-				let resolvedVersion = version;
-				let newVersionFile: string | undefined;
-
-				if (fs.existsSync(changesDir)) {
-					const found = fs
-						.readdirSync(changesDir)
-						.filter((f) => /^\d/.test(f) && f.endsWith(".md"))
-						.find((f) => !beforeVersionedFiles.has(f));
-
-					if (found) {
-						const content = fs.readFileSync(path.join(changesDir, found), "utf-8");
-						const match = content.split("\n")[0]?.match(/^##\s+(.+?)\s+-\s+\d{4}-\d{2}-\d{2}/);
-
-						if (match) resolvedVersion = match[1].trim();
-
-						newVersionFile = found;
-					}
-				}
-
-				const currentUnreleased = new Set(
-					fs.existsSync(batchUnreleasedDir)
-						? fs.readdirSync(batchUnreleasedDir).filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"))
-						: [],
-				);
-				const deletedUnreleasedFiles = [...beforeUnreleasedFiles]
-					.filter((f) => !currentUnreleased.has(f))
-					.map((f) => path.join(batchUnreleasedDir, f));
+				const newVersionFile = listReleaseFiles(ws.root, ws.config).find((f) => !beforeReleases.has(f));
+				const resolvedVersion = newVersionFile ? versionFromFile(newVersionFile, ws.config) : version;
+				const afterUnreleased = new Set(listUnreleasedFiles(ws.root, ws.config));
+				const deletedUnreleasedFiles = beforeUnreleased.filter((f) => !afterUnreleased.has(f));
 
 				await runChangie(ws.root, ["merge"], getConfiguredPath());
 
 				const changieCfg = vscode.workspace.getConfiguration("changie");
-				const shouldUpdate = changieCfg.get<boolean>("updateVersionFiles", true);
-
-				if (shouldUpdate) {
+				const bumped =
+					changieCfg.get<boolean>("updateVersionFiles", true) &&
 					bumpVersionFiles(ws.root, resolvedVersion);
-				}
 
 				if (changieCfg.get<boolean>("autoCommitOnBatchRelease", false)) {
 					const msgTemplate = changieCfg.get<string>("commitMessageBatchRelease", "Preparing release <version>");
-					const msg = msgTemplate.replace("<version>", resolvedVersion);
+					const msg = msgTemplate.split("<version>").join(resolvedVersion);
 					const filesToStage: string[] = [
 						path.join(ws.root, ws.config.changelogPath),
 						...deletedUnreleasedFiles,
 					];
 
 					if (newVersionFile) {
-						filesToStage.push(path.join(changesDir, newVersionFile));
+						filesToStage.push(newVersionFile);
 					}
 
-					if (shouldUpdate) {
-						filesToStage.push(path.join(ws.root, "package.json"));
-
-						if (fs.existsSync(path.join(ws.root, "package-lock.json"))) {
-							filesToStage.push(path.join(ws.root, "package-lock.json"));
-						}
+					if (bumped) {
+						filesToStage.push(
+							path.join(ws.root, "package.json"),
+							path.join(ws.root, "package-lock.json"),
+						);
 					}
 
 					try {
 						await runGitCommit(ws.root, filesToStage, msg);
 					} catch (gitErr) {
-						void vscode.window.showWarningMessage(`Release batched but git commit failed: ${String(gitErr)}`);
+						void vscode.window.showWarningMessage(`Release batched but git commit failed: ${describeError(gitErr)}`);
 					}
 				}
 
@@ -367,7 +379,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 				if (isEnoentError(err)) {
 					await handleChangieNotFound(ws.root);
 				} else {
-					void vscode.window.showErrorMessage(`changie batch/merge failed: ${String(err)}`);
+					void vscode.window.showErrorMessage(`changie batch/merge failed: ${describeError(err)}`);
 				}
 			}
 		}),
@@ -375,6 +387,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand("changie.mergeChangelog", async () => {
+			if (!requireTrust()) return;
+
 			const ws = await pickWorkspace(currentWorkspaces);
 
 			if (!ws) return;
@@ -403,7 +417,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 				if (isEnoentError(err)) {
 					await handleChangieNotFound(ws.root);
 				} else {
-					void vscode.window.showErrorMessage(`changie merge failed: ${String(err)}`);
+					void vscode.window.showErrorMessage(`changie merge failed: ${describeError(err)}`);
 				}
 			}
 		}),
@@ -428,7 +442,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 	);
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand("changie.deleteEntry", async (item: EntryItem) => {
+		vscode.commands.registerCommand("changie.deleteEntry", async (item?: EntryItem) => {
+			if (!(item instanceof EntryItem)) return;
+
 			const confirmed = await vscode.window.showWarningMessage(
 				`Delete entry: "${item.entry.body}"?`,
 				{ modal: true },
@@ -451,16 +467,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 
 				refresh();
 			} catch (err) {
-				void vscode.window.showErrorMessage(`Failed to delete entry: ${String(err)}`);
+				void vscode.window.showErrorMessage(`Failed to delete entry: ${describeError(err)}`);
 			}
 		}),
 	);
 
-	setupFileWatchers(context, refresh);
+	const watchers = new WorkspaceWatchers(refresh);
+
+	context.subscriptions.push(watchers);
 
 	context.subscriptions.push(
 		vscode.workspace.onDidChangeWorkspaceFolders(() => {
-			setupFileWatchers(context, refresh);
+			watchers.rebuild();
 
 			refresh();
 		}),
@@ -479,67 +497,82 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 	return { provider, releasesProvider };
 }
 
-async function pickKind(config: ChangieConfig): Promise<string | undefined> {
-	if (config.kinds.length === 0) {
-		return vscode.window.showInputBox({
-			prompt: "Enter the kind of change",
-			placeHolder: "e.g. Features",
-		});
-	}
+// Resolves to "" when the project has no components, undefined when cancelled.
+async function pickComponent(config: ChangieConfig): Promise<string | undefined> {
+	if (config.components.length === 0) return "";
+
+	return vscode.window.showQuickPick(config.components, { placeHolder: "Select component" });
+}
+
+// Resolves to an empty label when the project has no kinds, because changie
+// rejects --kind in that case. Resolves to undefined when cancelled.
+async function pickKind(config: ChangieConfig): Promise<KindConfig | undefined> {
+	if (config.kinds.length === 0) return { label: "" };
 
 	const picked = await vscode.window.showQuickPick(
-		config.kinds.map((k) => k.label),
+		config.kinds.map((kind) => ({ label: kind.label, config: kind })),
 		{ placeHolder: "Select kind of change" },
 	);
 
-	return picked;
+	return picked?.config;
 }
 
-const watchers: vscode.FileSystemWatcher[] = [];
+const REFRESH_DELAY_MS = 100;
 
-function setupFileWatchers(
-	context: vscode.ExtensionContext,
+class WorkspaceWatchers implements vscode.Disposable {
+	private watchers: vscode.FileSystemWatcher[] = [];
 
-	refresh: ()=> void,
-): void {
-	for (const w of watchers) w.dispose();
+	private timer: NodeJS.Timeout | undefined;
 
-	watchers.length = 0;
-
-	const folders = vscode.workspace.workspaceFolders ?? [];
-
-	for (const folder of folders) {
-		const config = readConfig(folder.uri.fsPath);
-
-		if (!config) continue;
-
-		const pattern = new vscode.RelativePattern(folder, `${config.changesDir}/**`);
-		const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-
-		watcher.onDidCreate(() => refresh());
-		watcher.onDidDelete(() => refresh());
-		watcher.onDidChange(() => refresh());
-
-		context.subscriptions.push(watcher);
-
-		watchers.push(watcher);
+	constructor(private readonly refresh: () => void) {
+		this.rebuild();
 	}
-}
 
-export function deactivate(): void {
-	for (const w of watchers) w.dispose();
+	rebuild(): void {
+		for (const w of this.watchers) w.dispose();
 
-	watchers.length = 0;
-}
+		this.watchers = [];
 
-export function isChangieAvailable(workspaceRoot: string): boolean {
-	const bin = findChangieBin(workspaceRoot, getConfiguredPath());
+		for (const folder of vscode.workspace.workspaceFolders ?? []) {
+			// Watched even when absent, so adding a config reveals the views. A config
+			// edit can also move changesDir, so the watchers are rebuilt with it.
+			this.watch(folder, ".changie.{yaml,yml}", () => {
+				this.rebuild();
+				this.scheduleRefresh();
+			});
 
-	try {
-		fs.accessSync(bin, fs.constants.X_OK);
+			const config = readConfig(folder.uri.fsPath);
 
-		return true;
-	} catch {
-		return bin === "changie";
+			if (config) {
+				const dir = path.normalize(config.changesDir).split(path.sep).join("/");
+
+				this.watch(folder, `${dir}/**`, () => this.scheduleRefresh());
+			}
+		}
+	}
+
+	dispose(): void {
+		clearTimeout(this.timer);
+
+		for (const w of this.watchers) w.dispose();
+
+		this.watchers = [];
+	}
+
+	private watch(folder: vscode.WorkspaceFolder, glob: string, onEvent: () => void): void {
+		const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, glob));
+
+		watcher.onDidCreate(onEvent);
+		watcher.onDidDelete(onEvent);
+		watcher.onDidChange(onEvent);
+
+		this.watchers.push(watcher);
+	}
+
+	// Batching a release touches many files at once; refresh once for all of them.
+	private scheduleRefresh(): void {
+		clearTimeout(this.timer);
+
+		this.timer = setTimeout(this.refresh, REFRESH_DELAY_MS);
 	}
 }

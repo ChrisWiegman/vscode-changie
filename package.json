@@ -19,7 +19,7 @@
 	"capabilities": {
 		"untrustedWorkspaces": {
 			"supported": "limited",
-			"description": "In untrusted workspaces, the changie.executablePath setting cannot be overridden — the extension falls back to changie on PATH.",
+			"description": "In untrusted workspaces, entries and releases can be browsed, but commands that run changie or git are disabled.",
 			"restrictedConfigurations": [
 				"changie.executablePath"
 			]
@@ -96,6 +96,12 @@
 			]
 		},
 		"menus": {
+			"commandPalette": [
+				{
+					"command": "changie.deleteEntry",
+					"when": "false"
+				}
+			],
 			"view/title": [
 				{
 					"command": "changie.newEntry",
@@ -128,6 +134,11 @@
 					"command": "changie.deleteEntry",
 					"when": "view == changie.entries && viewItem == entry",
 					"group": "inline"
+				},
+				{
+					"command": "changie.deleteEntry",
+					"when": "view == changie.entries && viewItem == entry",
+					"group": "changie@1"
 				}
 			]
 		},
@@ -200,7 +211,6 @@
 		"eslint": "^10.17.0",
 		"mocha": "^12.0.3",
 		"sinon": "^22.1.0",
-		"ts-node": "^10.9.2",
 		"typescript": "npm:@typescript/typescript6@^6.0.2",
 		"typescript-eslint": "^8.77.0"
 	}

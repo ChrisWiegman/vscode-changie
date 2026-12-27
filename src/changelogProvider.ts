@@ -1,4 +1,3 @@
-import * as path from "path";
 import * as vscode from "vscode";
 import type { ChangeEntry, WorkspaceInfo } from "./types";
 
@@ -18,7 +17,8 @@ export class EntryItem extends vscode.TreeItem {
 	readonly entry: ChangeEntry;
 
 	constructor(entry: ChangeEntry) {
-		super(entry.body, vscode.TreeItemCollapsibleState.None);
+		// Tree rows are a single line; the tooltip has the full text.
+		super(entry.body.split("\n")[0] || "(empty)", vscode.TreeItemCollapsibleState.None);
 
 		this.entry = entry;
 		this.contextValue = "entry";
@@ -89,37 +89,30 @@ export class ChangelogProvider implements vscode.TreeDataProvider<TreeNode> {
 
 		if (allEntries.length === 0) return [];
 
-		const byKind = groupByKind(allEntries);
+		// Follow the order kinds are configured in; unconfigured kinds go last.
+		const kindOrder = [
+			...new Set(this.workspaces.flatMap((ws) => ws.config.kinds.map((k) => k.label))),
+		];
+		const rank = (kind: string): number =>
+			kindOrder.includes(kind) ? kindOrder.indexOf(kind) : kindOrder.length;
+		const byKind = [...groupByKind(allEntries)].sort(([a], [b]) => rank(a) - rank(b));
 		const items: KindItem[] = [];
 
 		for (const [kind, entries] of byKind) {
-			const entryItems = entries.map((e) => new EntryItem(e));
-			const label =
-				this.workspaces.length > 1
-					? this.kindLabelWithWorkspace(kind, entries)
-					: kind;
-			const kindItem = new KindItem(label, entryItems);
+			const sources = this.workspaces.filter((ws) =>
+				entries.some((e) => e.workspaceRoot === ws.root),
+			);
 
-			items.push(kindItem);
+			for (const ws of sources) {
+				const entryItems = entries
+					.filter((e) => e.workspaceRoot === ws.root)
+					.map((e) => new EntryItem(e));
+
+				items.push(new KindItem(sources.length > 1 ? `${kind} (${ws.name})` : kind, entryItems));
+			}
 		}
 
 		return items;
-	}
-
-	private kindLabelWithWorkspace(kind: string, entries: ChangeEntry[]): string {
-		const workspaceNames = [...new Set(entries.map((e) => e.workspaceName))];
-
-		if (workspaceNames.length === 1) {
-			return `${kind} (${workspaceNames[0]})`;
-		}
-
-		return kind;
-	}
-
-	getEntryFilePath(label: string): string | undefined {
-		const all = this.workspaces.flatMap((ws) => ws.entries);
-
-		return all.find((e) => e.body === label || path.basename(e.filePath) === label)?.filePath;
 	}
 
 	getTotalUnreleased(): number {

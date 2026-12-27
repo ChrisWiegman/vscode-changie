@@ -3,50 +3,148 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { promisify } from "util";
-import type { ChangeEntry, ChangieConfig, ReleaseEntry, ReleaseInfo } from "./types";
+import type { ChangeEntry, ChangieConfig, KindConfig, ReleaseEntry, ReleaseInfo } from "./types";
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_KINDS = [
-	{ label: "Added" },
-	{ label: "Changed" },
-	{ label: "Deprecated" },
-	{ label: "Removed" },
-	{ label: "Fixed" },
-	{ label: "Security" },
-];
+// Group shown for changes in projects that do not configure any kinds.
+const UNKINDED = "Changes";
+
+// Fail rather than hang if the CLI never returns (e.g. it is waiting for input).
+const CLI_TIMEOUT_MS = 60_000;
+
+const DOUBLE_QUOTE_ESCAPES: Record<string, string> = {
+	0: "\0",
+	a: "\x07",
+	b: "\b",
+	e: "\x1b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+	v: "\v",
+};
+
+function parseScalar(raw: string): string {
+	const value = raw.trim();
+	const single = value.match(/^'((?:[^']|'')*)'\s*(?:#.*)?$/);
+
+	if (single) return single[1].replace(/''/g, "'");
+
+	const double = value.match(/^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$/);
+
+	if (double) {
+		return double[1].replace(
+			/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U([\da-fA-F]{8})|(.))/g,
+			(match, x?: string, u?: string, U?: string, char?: string) => {
+				if (char !== undefined) return DOUBLE_QUOTE_ESCAPES[char] ?? char;
+
+				const code = parseInt(x ?? u ?? U ?? "", 16);
+
+				return code <= 0x10ffff ? String.fromCodePoint(code) : match;
+			},
+		);
+	}
+
+	return value.replace(/(?:^|\s+)#.*$/, "");
+}
+
+function indentOf(line: string): number {
+	return line.length - line.trimStart().length;
+}
+
+// Joins the lines of a `|` (literal) or `>` (folded) block scalar.
+function parseBlockScalar(lines: string[], folded: boolean): string {
+	const indent = indentOf(lines.find((l) => l.trim().length > 0) ?? "");
+	const body = lines.map((l) => l.slice(indent)).join("\n").trimEnd();
+
+	return folded
+		? body.replace(/\n+/g, (breaks) => (breaks.length === 1 ? " " : breaks.slice(1)))
+		: body;
+}
 
 export function parseSimpleYaml(content: string): Record<string, string> {
 	const result: Record<string, string> = {};
+	const lines = content.split(/\r?\n/);
 
-	for (const line of content.split("\n")) {
-		const match = line.match(/^([\w-]+):\s*(.*)$/);
+	for (let i = 0; i < lines.length; i++) {
+		const match = lines[i].match(/^([\w-]+):(?:\s+(.*))?$/);
 
-		if (match) {
-			const value = match[2].trim();
+		if (!match) continue;
 
-			result[match[1]] = value.replace(/^['"](.*)['"]$/, "$1");
+		const value = match[2] ?? "";
+		const block = value.match(/^([|>])[-+\d]*\s*(?:#.*)?$/);
+
+		if (!block) {
+			result[match[1]] = parseScalar(value);
+
+			continue;
 		}
+
+		const blockLines: string[] = [];
+
+		while (i + 1 < lines.length && (lines[i + 1].trim() === "" || /^\s/.test(lines[i + 1]))) {
+			blockLines.push(lines[++i]);
+		}
+
+		result[match[1]] = parseBlockScalar(blockLines, block[1] === ">");
 	}
 
 	return result;
 }
 
-export function parseKindsFromConfig(content: string): Array<{ label: string }> {
-	const kinds: Array<{ label: string }> = [];
-	const kindsBlock = content.match(/^kinds:\s*\n((?:[ \t]+-[^\n]*\n?)*)/m);
+// Returns the raw text of each item in a top-level list, dedented so that an
+// item's own properties start at column zero.
+function parseListItems(content: string, key: string): string[] {
+	const lines = content.split(/\r?\n/);
+	const start = lines.findIndex((l) => new RegExp(`^${key}:\\s*(?:#.*)?$`).test(l));
 
-	if (!kindsBlock) return kinds;
+	if (start === -1) return [];
 
-	for (const line of kindsBlock[1].split("\n")) {
-		const labelMatch = line.match(/\s*-\s*label:\s*(.+)/);
+	const items: string[][] = [];
 
-		if (labelMatch) {
-			kinds.push({ label: labelMatch[1].trim() });
+	let listIndent = -1;
+	let itemIndent = 0;
+
+	for (const line of lines.slice(start + 1)) {
+		if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
+
+		const indent = indentOf(line);
+		const dash = line.match(/^\s*-\s+/);
+
+		if (dash && (listIndent === -1 || indent === listIndent)) {
+			listIndent = indent;
+			itemIndent = dash[0].length;
+
+			items.push([line.slice(itemIndent)]);
+		} else if (listIndent === -1 || indent <= listIndent) {
+			break;
+		} else {
+			items[items.length - 1].push(line.slice(Math.min(indent, itemIndent)));
+		}
+	}
+
+	return items.map((item) => item.join("\n"));
+}
+
+export function parseKindsFromConfig(content: string): KindConfig[] {
+	const kinds: KindConfig[] = [];
+
+	for (const item of parseListItems(content, "kinds")) {
+		const { key, label } = parseSimpleYaml(item);
+
+		if (key) {
+			kinds.push({ key, label: label || key });
+		} else if (label) {
+			kinds.push({ label });
 		}
 	}
 
 	return kinds;
+}
+
+export function parseComponentsFromConfig(content: string): string[] {
+	return parseListItems(content, "components").map(parseScalar).filter((c) => c.length > 0);
 }
 
 function isWithinDirectory(parent: string, childRelative: string): boolean {
@@ -80,11 +178,9 @@ export function readConfig(workspaceRoot: string): ChangieConfig | undefined {
 	}
 
 	const parsed = parseSimpleYaml(content);
-	const kinds = parseKindsFromConfig(content);
-
-	const changesDir = parsed.changesDir ?? ".changes";
-	const unreleasedDir = parsed.unreleasedDir ?? "unreleased";
-	const changelogPath = parsed.changelogPath ?? "CHANGELOG.md";
+	const changesDir = parsed.changesDir || ".changes";
+	const unreleasedDir = parsed.unreleasedDir || "unreleased";
+	const changelogPath = parsed.changelogPath || "CHANGELOG.md";
 
 	if (
 		!isWithinDirectory(workspaceRoot, changesDir) ||
@@ -98,8 +194,42 @@ export function readConfig(workspaceRoot: string): ChangieConfig | undefined {
 		changesDir,
 		unreleasedDir,
 		changelogPath,
-		kinds: kinds.length > 0 ? kinds : DEFAULT_KINDS,
+		versionExt: parsed.versionExt || "md",
+		kinds: parseKindsFromConfig(content),
+		components: parseComponentsFromConfig(content),
 	};
+}
+
+export function listUnreleasedFiles(workspaceRoot: string, config: ChangieConfig): string[] {
+	const dir = path.join(workspaceRoot, config.changesDir, config.unreleasedDir);
+
+	try {
+		return fs
+			.readdirSync(dir)
+			.filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"))
+			.map((f) => path.join(dir, f));
+	} catch {
+		return [];
+	}
+}
+
+export function listReleaseFiles(workspaceRoot: string, config: ChangieConfig): string[] {
+	const dir = path.join(workspaceRoot, config.changesDir);
+
+	try {
+		return fs
+			.readdirSync(dir)
+			.filter((f) => /^v?\d/.test(f) && f.endsWith(`.${config.versionExt}`))
+			.map((f) => path.join(dir, f));
+	} catch {
+		return [];
+	}
+}
+
+// Changie names each release file after its version, so the file name is
+// reliable no matter how the project customizes versionFormat.
+export function versionFromFile(filePath: string, config: ChangieConfig): string {
+	return path.basename(filePath, `.${config.versionExt}`);
 }
 
 export function readUnreleasedEntries(
@@ -107,29 +237,16 @@ export function readUnreleasedEntries(
 	workspaceName: string,
 	config: ChangieConfig,
 ): ChangeEntry[] {
-	const dir = path.join(workspaceRoot, config.changesDir, config.unreleasedDir);
-
-	if (!fs.existsSync(dir)) return [];
-
-	let files: string[];
-
-	try {
-		files = fs.readdirSync(dir).filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"));
-	} catch {
-		return [];
-	}
-
 	const entries: ChangeEntry[] = [];
 
-	for (const file of files) {
-		const filePath = path.join(dir, file);
-
+	for (const filePath of listUnreleasedFiles(workspaceRoot, config)) {
 		try {
 			const content = fs.readFileSync(filePath, "utf-8");
 			const data = parseSimpleYaml(content);
 
 			entries.push({
-				kind: data.kind ?? "Unknown",
+				// Fragments store the kind's key when it has one; show its label.
+				kind: config.kinds.find((k) => k.key === data.kind)?.label ?? (data.kind || UNKINDED),
 				body: data.body ?? "",
 				time: data.time,
 				filePath,
@@ -146,22 +263,19 @@ export function readUnreleasedEntries(
 
 function parseReleaseFile(
 	content: string,
+	version: string,
 	filePath: string,
 	workspaceRoot: string,
 	workspaceName: string,
-): ReleaseInfo | undefined {
-	const lines = content.split("\n");
-	const headerMatch = lines[0]?.match(/^##\s+(.+?)\s+-\s+(\d{4}-\d{2}-\d{2})/);
-
-	if (!headerMatch) return undefined;
-
-	const version = headerMatch[1].trim();
-	const date = headerMatch[2];
+): ReleaseInfo {
+	const lines = content.split(/\r?\n/);
+	const header = lines.find((l) => /^##\s/.test(l)) ?? "";
+	const date = header.match(/\d{4}-\d{2}-\d{2}/)?.[0] ?? "";
 	const entries: ReleaseEntry[] = [];
 
-	let currentKind = "";
+	let currentKind = UNKINDED;
 
-	for (const line of lines.slice(1)) {
+	for (const line of lines) {
 		const kindMatch = line.match(/^###\s+(.+)/);
 
 		if (kindMatch) {
@@ -170,9 +284,9 @@ function parseReleaseFile(
 			continue;
 		}
 
-		const entryMatch = line.match(/^\*\s+(.+)/);
+		const entryMatch = line.match(/^[*+-]\s+(.+)/);
 
-		if (entryMatch && currentKind) {
+		if (entryMatch) {
 			entries.push({ kind: currentKind, body: entryMatch[1].trim() });
 		}
 	}
@@ -185,40 +299,63 @@ export function readReleases(
 	workspaceName: string,
 	config: ChangieConfig,
 ): ReleaseInfo[] {
-	const changesDir = path.join(workspaceRoot, config.changesDir);
-
-	if (!fs.existsSync(changesDir)) return [];
-
-	let files: string[];
-
-	try {
-		files = fs.readdirSync(changesDir).filter((f) => /^\d/.test(f) && f.endsWith(".md"));
-	} catch {
-		return [];
-	}
-
 	const releases: ReleaseInfo[] = [];
 
-	for (const file of files) {
-		const filePath = path.join(changesDir, file);
-
+	for (const filePath of listReleaseFiles(workspaceRoot, config)) {
 		try {
 			const content = fs.readFileSync(filePath, "utf-8");
-			const release = parseReleaseFile(content, filePath, workspaceRoot, workspaceName);
+			const version = versionFromFile(filePath, config);
 
-			if (release) releases.push(release);
+			releases.push(parseReleaseFile(content, version, filePath, workspaceRoot, workspaceName));
 		} catch {
 			// skip malformed files
 		}
 	}
 
-	return releases.sort((a, b) =>
-		b.version.localeCompare(a.version, undefined, { numeric: true }),
-	);
+	return releases.sort((a, b) => compareVersions(b.version, a.version));
+}
+
+export function compareVersions(a: string, b: string): number {
+	const [aCore, aPre] = splitPrerelease(a);
+	const [bCore, bPre] = splitPrerelease(b);
+	const core = aCore.localeCompare(bCore, undefined, { numeric: true });
+
+	if (core !== 0) return core;
+
+	// A prerelease precedes the release it leads up to.
+	if (!aPre || !bPre) return Number(!aPre) - Number(!bPre);
+
+	return aPre.localeCompare(bPre, undefined, { numeric: true });
+}
+
+function splitPrerelease(version: string): [string, string] {
+	const [, core, pre] = normalizeVersion(version).match(/^([^-+]*)(?:-([^+]*))?/) ?? [];
+
+	return [core ?? "", pre ?? ""];
+}
+
+function isExecutable(filePath: string): boolean {
+	try {
+		fs.accessSync(filePath, fs.constants.X_OK);
+
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 export function findChangieBin(workspaceRoot: string, configuredPath?: string): string {
 	if (configuredPath) return configuredPath;
+
+	// Prefer the native binary inside the npm package. The .bin entry is a Node
+	// script, which fails when node is not on VS Code's PATH, and on Windows it is
+	// a .cmd shim that execFile cannot run.
+	const ext = process.platform === "win32" ? ".exe" : "";
+	const native = path.join(
+		workspaceRoot, "node_modules", "changie", "npm", "dist", `${process.platform}-${process.arch}${ext}`,
+	);
+
+	if (isExecutable(native)) return native;
 
 	const local = path.join(workspaceRoot, "node_modules", ".bin", "changie");
 
@@ -254,11 +391,16 @@ export async function runChangie(
 	];
 	const env = {
 		...process.env,
+		// Tells changie to fail on missing values instead of prompting forever.
+		CI: "true",
 		PATH: [...extraPaths, process.env.PATH ?? ""].join(path.delimiter),
 	};
-	const { stdout, stderr } = await execFileAsync(bin, args, { cwd: workspaceRoot, env });
-
-	if (stderr) throw new Error(stderr);
+	// A non-zero exit rejects. Output on stderr alone may just be a warning.
+	const { stdout } = await execFileAsync(bin, args, {
+		cwd: workspaceRoot,
+		env,
+		timeout: CLI_TIMEOUT_MS,
+	});
 
 	return stdout;
 }
@@ -268,8 +410,27 @@ export async function runGitCommit(
 	filePaths: string[],
 	message: string,
 ): Promise<void> {
-	await execFileAsync("git", ["add", "--", ...filePaths], { cwd: workspaceRoot });
-	await execFileAsync("git", ["commit", "-m", message], { cwd: workspaceRoot });
+	const options = {
+		cwd: workspaceRoot,
+		// Treat paths literally, even when they contain glob characters.
+		env: { ...process.env, GIT_LITERAL_PATHSPECS: "1" },
+	};
+
+	// `git add` fails outright if any path is ignored, or missing and untracked
+	// (such as an entry that was batched before ever being committed).
+	const { stdout } = await execFileAsync(
+		"git",
+		["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...filePaths],
+		options,
+	);
+	const known = [...new Set(stdout.split("\0").filter((f) => f.length > 0))];
+
+	if (known.length === 0) throw new Error("no files to commit");
+
+	await execFileAsync("git", ["add", "--", ...known], options);
+
+	// Naming the paths keeps anything else the user has staged out of this commit.
+	await execFileAsync("git", ["commit", "-m", message, "--", ...known], options);
 }
 
 export function isChangieInPackageJson(workspaceRoot: string): boolean {
@@ -299,6 +460,19 @@ export interface VersionBumpResult {
 	noVersionField: boolean;
 }
 
+// Edits the text rather than re-serializing so the file keeps its formatting.
+// Nested objects can have their own "version", so check which one was changed.
+function replaceTopLevelVersion(content: string, version: string): string | undefined {
+	for (const match of content.matchAll(/("version"\s*:\s*)"[^"]*"/g)) {
+		const end = match.index + match[0].length;
+		const candidate = `${content.slice(0, match.index)}${match[1]}"${version}"${content.slice(end)}`;
+
+		if ((JSON.parse(candidate) as Record<string, unknown>).version === version) return candidate;
+	}
+
+	return undefined;
+}
+
 export function updatePackageVersionFiles(
 	workspaceRoot: string,
 	version: string,
@@ -306,7 +480,7 @@ export function updatePackageVersionFiles(
 	const semver = normalizeVersion(version);
 
 	// Reject versions that would break JSON structure or contain control characters
-	if (!/^\d/.test(semver) || semver.includes("\"") || semver.includes("\n") || semver.includes("\r")) {
+	if (!/^\d/.test(semver) || /["\\\r\n]/.test(semver)) {
 		return { bumped: false, noVersionField: false };
 	}
 
@@ -328,11 +502,11 @@ export function updatePackageVersionFiles(
 		return { bumped: false, noVersionField: true };
 	}
 
-	// Use a function replacement to prevent special replacement patterns ($&, $', $`) from
-	// being interpreted when the version string contains those characters.
-	const updatedPkg = pkgContent.replace(/"version":\s*"[^"]*"/, () => `"version": "${semver}"`);
+	if (pkg.version !== semver) {
+		const updatedPkg = replaceTopLevelVersion(pkgContent, semver);
 
-	if (updatedPkg !== pkgContent) {
+		if (updatedPkg === undefined) return { bumped: false, noVersionField: false };
+
 		fs.writeFileSync(pkgPath, updatedPkg);
 	}
 
@@ -359,7 +533,7 @@ export function updatePackageVersionFiles(
 			}
 
 			if (changed) {
-				const indentMatch = lockContent.match(/^{\n(\s+)/);
+				const indentMatch = lockContent.match(/^{\r?\n([ \t]+)/);
 				const indent = indentMatch ? indentMatch[1] : "  ";
 
 				fs.writeFileSync(lockPath, JSON.stringify(lock, null, indent) + "\n");

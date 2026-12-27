@@ -1,0 +1,3 @@
+kind: Bug Fixes
+body: Fix quoted and multi-line entry text, nested version fields in package.json, and detection of config file changes
+time: 2026-12-27T10:02:16.484415-06:00

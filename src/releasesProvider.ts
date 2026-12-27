@@ -1,14 +1,17 @@
 import * as vscode from "vscode";
+import { compareVersions } from "./changie";
 import type { ReleaseInfo, WorkspaceInfo } from "./types";
 
 export class ReleaseItem extends vscode.TreeItem {
-	constructor(public readonly release: ReleaseInfo) {
+	constructor(public readonly release: ReleaseInfo, showWorkspace = false) {
 		super(release.version, vscode.TreeItemCollapsibleState.Collapsed);
 
-		this.description = release.date;
+		const details = [release.date, showWorkspace ? release.workspaceName : ""].filter((d) => d);
+
+		this.description = details.join(" · ");
 		this.iconPath = new vscode.ThemeIcon("tag");
 		this.contextValue = "release";
-		this.tooltip = `${release.version} — ${release.date}`;
+		this.tooltip = [release.version, ...details].join(" — ");
 		this.command = {
 			command: "vscode.open",
 			title: "Open Release File",
@@ -101,10 +104,8 @@ export class ReleasesProvider implements vscode.TreeDataProvider<ReleasesNode> {
 	private buildRootItems(): ReleasesNode[] {
 		const allReleases = this.workspaces.flatMap((ws) => ws.releases);
 
-		allReleases.sort((a, b) =>
-			b.version.localeCompare(a.version, undefined, { numeric: true }),
-		);
+		allReleases.sort((a, b) => compareVersions(b.version, a.version));
 
-		return allReleases.map((r) => new ReleaseItem(r));
+		return allReleases.map((r) => new ReleaseItem(r, this.workspaces.length > 1));
 	}
 }

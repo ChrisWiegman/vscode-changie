@@ -1,4 +1,5 @@
 export interface KindConfig {
+	key?: string;
 	label: string;
 }
 
@@ -6,7 +7,9 @@ export interface ChangieConfig {
 	changesDir: string;
 	unreleasedDir: string;
 	changelogPath: string;
+	versionExt: string;
 	kinds: KindConfig[];
+	components: string[];
 }
 
 export interface ChangeEntry {

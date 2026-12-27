@@ -37,5 +37,9 @@ jobs:
       - name: Run Lint
         run: npm run lint
 
-      - name: Run Tests
-        run: xvfb-run -a npm run test
+      - name: Run Unit Tests
+        run: npm test
+
+      # VS Code needs a display, which the runner does not have.
+      - name: Run Extension Tests
+        run: xvfb-run -a npm run test:extension

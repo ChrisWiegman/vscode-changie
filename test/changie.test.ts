@@ -4,14 +4,18 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, it } from "mocha";
 import {
+	compareVersions,
 	findChangieBin,
 	findConfigPath,
 	isChangieInPackageJson,
 	normalizeVersion,
+	parseComponentsFromConfig,
 	parseKindsFromConfig,
 	parseSimpleYaml,
 	readConfig,
+	readReleases,
 	readUnreleasedEntries,
+	runChangie,
 	runGitCommit,
 	updatePackageVersionFiles,
 } from "../src/changie";
@@ -145,11 +149,9 @@ describe("readConfig", () => {
 		assert.deepStrictEqual(config?.kinds, [{ label: "Features" }, { label: "Bug Fixes" }]);
 	});
 
-	it("falls back to default kinds when none configured", () => {
+	it("has no kinds when none are configured, matching changie", () => {
 		fs.writeFileSync(path.join(tmpDir, ".changie.yaml"), "changesDir: .changes\n");
-		const config = readConfig(tmpDir);
-		assert.ok(config?.kinds.length ?? 0 > 0);
-		assert.ok(config?.kinds.some((k) => k.label === "Added"));
+		assert.deepStrictEqual(readConfig(tmpDir)?.kinds, []);
 	});
 
 	it("returns undefined when changesDir escapes workspace root via path traversal", () => {
@@ -181,7 +183,9 @@ describe("readUnreleasedEntries", () => {
 		changesDir: ".changes",
 		unreleasedDir: "unreleased",
 		changelogPath: "CHANGELOG.md",
+		versionExt: "md",
 		kinds: [],
+		components: [],
 	};
 
 	beforeEach(() => {
@@ -512,5 +516,136 @@ describe("findChangieBin", () => {
 	it("falls back to changie on PATH when no local binary", () => {
 		const result = findChangieBin(tmpDir);
 		assert.strictEqual(result, "changie");
+	});
+});
+
+describe("YAML written by changie", () => {
+	it("unescapes quoted scalars", () => {
+		assert.strictEqual(parseSimpleYaml("body: 'it''s: a \"quoted\" # thing'").body, "it's: a \"quoted\" # thing");
+		assert.strictEqual(parseSimpleYaml("body: '''single'' and ''double'''").body, "'single' and 'double'");
+		assert.strictEqual(parseSimpleYaml("body: \"tab\\tand \\u00e9\"").body, "tab\tand \u00e9");
+	});
+
+	it("reads block scalars and the keys after them", () => {
+		const result = parseSimpleYaml("kind: Added\nbody: |-\n    line one\n\n    key: two\ntime: now\n");
+		assert.deepStrictEqual(result, { kind: "Added", body: "line one\n\nkey: two", time: "now" });
+		assert.strictEqual(parseSimpleYaml("body: >-\n  one\n  two\n").body, "one two");
+	});
+
+	it("handles CRLF and trailing comments but keeps other # characters", () => {
+		assert.deepStrictEqual(parseSimpleYaml("a: .changes # dir\r\nb: fix#12\r\n"), { a: ".changes", b: "fix#12" });
+	});
+
+	it("parses every kind when kinds have extra properties", () => {
+		const content = [
+			"kinds:",
+			"- label: Added",
+			"  auto: minor",
+			"  additionalChoices:",
+			"  - key: Issue",
+			"    label: Nested",
+			"",
+			"- key: sec # comment",
+			"  label: \"Security\"",
+			"- key: only",
+			"newlines:",
+			"  - label: Nope",
+		].join("\n");
+		assert.deepStrictEqual(parseKindsFromConfig(content), [
+			{ label: "Added" },
+			{ key: "sec", label: "Security" },
+			{ key: "only", label: "only" },
+		]);
+	});
+
+	it("parses components", () => {
+		assert.deepStrictEqual(parseComponentsFromConfig("components:\n  - api\n  - 'ui'\nkinds:\n"), ["api", "ui"]);
+	});
+});
+
+describe("compareVersions", () => {
+	it("orders numerically, ignores a v prefix and puts prereleases first", () => {
+		const sorted = ["v1.10.0", "1.2.0", "1.10.0-rc.2", "1.10.0-rc.10", "0.9.0"].sort(compareVersions);
+		assert.deepStrictEqual(sorted, ["0.9.0", "1.2.0", "1.10.0-rc.2", "1.10.0-rc.10", "v1.10.0"]);
+	});
+});
+
+describe("with a temporary directory", () => {
+	let tmpDir: string;
+
+	beforeEach(() => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "changie-test-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	const config = {
+		changesDir: ".changes",
+		unreleasedDir: "unreleased",
+		changelogPath: "CHANGELOG.md",
+		versionExt: "md",
+		kinds: [{ key: "sec", label: "Security" }],
+		components: [],
+	};
+
+	it("shows a kind's label for entries stored by key", () => {
+		const dir = path.join(tmpDir, ".changes", "unreleased");
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "a.yaml"), "kind: sec\nbody: x\n");
+		assert.strictEqual(readUnreleasedEntries(tmpDir, "ws", config)[0].kind, "Security");
+	});
+
+	it("reads releases with a v prefix or a custom header", () => {
+		const dir = path.join(tmpDir, ".changes");
+		fs.mkdirSync(dir);
+		fs.writeFileSync(path.join(dir, "v1.0.0.md"), "## v1.0.0 - 2026-01-02\n### Added\n* one\n");
+		fs.writeFileSync(path.join(dir, "v1.1.0.md"), "## [v1.1.0](https://example.com)\n- two\n");
+		fs.writeFileSync(path.join(dir, "header.tpl.md"), "# Changelog\n");
+		const releases = readReleases(tmpDir, "ws", config);
+		assert.deepStrictEqual(releases.map((r) => [r.version, r.date]), [["v1.1.0", ""], ["v1.0.0", "2026-01-02"]]);
+		assert.deepStrictEqual(releases[1].entries, [{ kind: "Added", body: "one" }]);
+		assert.strictEqual(releases[0].entries[0].body, "two");
+	});
+
+	it("updates the top-level version, not a nested one", () => {
+		const pkgPath = path.join(tmpDir, "package.json");
+		fs.writeFileSync(pkgPath, "{\n  \"tool\": { \"version\": \"9\" },\n  \"version\": \"1.0.0\"\n}\n");
+		assert.strictEqual(updatePackageVersionFiles(tmpDir, "v1.1.0").bumped, true);
+		assert.strictEqual(
+			fs.readFileSync(pkgPath, "utf-8"),
+			"{\n  \"tool\": { \"version\": \"9\" },\n  \"version\": \"1.1.0\"\n}\n",
+		);
+	});
+
+	it("commits only the named files, tolerating missing and ignored ones", async () => {
+		const { execFileSync } = require("child_process") as typeof import("child_process");
+		const git = (...args: string[]): string => execFileSync("git", args, { cwd: tmpDir }).toString().trim();
+		const file = (name: string): string => path.join(tmpDir, name);
+		git("init");
+		git("config", "user.email", "test@test.com");
+		git("config", "user.name", "Test");
+		fs.writeFileSync(file(".gitignore"), "ignored\n");
+		fs.writeFileSync(file("old"), "old");
+		git("add", ".");
+		git("commit", "-m", "first");
+		fs.writeFileSync(file("staged"), "mine");
+		git("add", "staged");
+		fs.writeFileSync(file("ignored"), "x");
+		fs.writeFileSync(file("new"), "x");
+		fs.unlinkSync(file("old"));
+
+		await runGitCommit(tmpDir, ["new", "old", "ignored", "never-existed"].map(file), "msg");
+
+		assert.deepStrictEqual(git("show", "--format=", "--name-only", "HEAD").split("\n"), ["new", "old"]);
+		assert.strictEqual(git("status", "--porcelain"), "A  staged");
+	});
+
+	(process.platform === "win32" ? it.skip : it)("treats stderr as an error only on failure", async () => {
+		const bin = path.join(tmpDir, "fake");
+		fs.writeFileSync(bin, "#!/bin/sh\necho warning >&2\necho \"$CI\"\nexit $1\n", { mode: 0o755 });
+		assert.strictEqual(await runChangie(tmpDir, ["0"], bin), "true\n");
+		await assert.rejects(() => runChangie(tmpDir, ["1"], bin));
 	});
 });

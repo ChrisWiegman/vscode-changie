@@ -2,6 +2,8 @@
 
 Manage [changie](https://changie.dev) changelog entries without leaving your editor. Add new entries, batch them into a release, and browse your full release history — all from the VS Code sidebar.
 
+This is an independent project. It isn't affiliated with or endorsed by the [Changie](https://changie.dev) project.
+
 ## Features
 
 ### Unreleased Changes panel
